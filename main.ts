@@ -3,11 +3,22 @@
 // IDA* search), improved over a first-solution-only two-phase search by:
 //   - continuing the search for shorter solutions inside a deterministic node
 //     budget (the search counts nodes, never the clock),
+//   - heuristic move ordering: at every search node the candidate moves are
+//     tried in buckets by their resulting pruning distance — moves that lower
+//     it first, then moves that keep it, then moves that raise it. The
+//     ordering key is a single pruning table per phase (sliceTwist in
+//     phase 1, sliceURtoDFParity in phase 2), one lookup per candidate, so
+//     the ordering costs little per node but finds short solutions with far
+//     fewer nodes than a fixed move order. The full two-table distance is
+//     still used for pruning at each node entry, so the search stays correct.
 //   - solving the inverse cube as a second, independent search,
 //   - solving the cube in the other two axis orientations (a different
 //     U/D axis changes the two-phase subgroup, so the search explores
-//     genuinely different solutions),
+//     genuinely different solutions), including the inverse in each axis,
 //   - searching with permuted move orders, which explore the tree differently,
+//   - a deep 20M-node search in the alternate (F) axis for the two worst
+//     cubes before the regular rounds: a short solution in another axis
+//     frame often needs a deeper search than the 5M rounds allow,
 //   - post-search shortening (deleting move windows that still solve the cube).
 // Deterministic: every cut-off is a node count, so two runs give byte-identical
 // outputs. Plain JavaScript in a .ts file (Node strips nothing here); only
@@ -388,16 +399,59 @@ function solve(cube, { maxLength = 22, nodes: nodeBudget = 6000000, faceOrder = 
   const dist2 = (urtodf, urftodlf, frtobr, parity) =>
     Math.max(T.sliceURtoDFParity[(N_SLICE2 * urtodf + frtobr) * 2 + parity], T.sliceURFtoDLFParity[(N_SLICE2 * urftodlf + frtobr) * 2 + parity]);
 
-  function phase2(depth, togo, urtodf, urftodlf, frtobr, parity, last) {
-    if (++spent > nodeBudget) { stop = true; return false; }
-    if (togo === 0) return dist2(urtodf, urftodlf, frtobr, parity) === 0;
-    if (dist2(urtodf, urftodlf, frtobr, parity) > togo) return false;
-    const next = next2[last];
+  // Flat per-depth scratch for bucket-ordering candidates (one flat
+  // typed array per field, depth*18 + k; flat arrays stay optimised, an
+  // array of small arrays does not). orderMoves computes each candidate's
+  // resulting pruning distance and coordinates, stores them in face order
+  // and skips pruned moves. The caller tries them in three buckets: moves
+  // that lower the distance, then moves that keep it, then moves that
+  // raise it — the greedy-descent order that finds short solutions fast.
+  const SM = new Int8Array(64 * 18), SD = new Int8Array(64 * 18);
+  const SA = new Int32Array(64 * 18), SB = new Int32Array(64 * 18), SC = new Int32Array(64 * 18);
+  const SE = new Int8Array(64 * 18);
+  function orderMoves(next, depth, kind, a, b, c, d, togo) {
+    const base = depth * 18;
+    let n = 0;
     for (let k = 0; k < next.length; k++) {
       const m = next[k];
-      path[depth] = m;
-      if (phase2(depth + 1, togo - 1, T.URtoDF[urtodf * 18 + m], T.URFtoDLF[urftodlf * 18 + m], T.FRtoBR[frtobr * 18 + m], PARITY_MOVE[parity][m], (m / 3) | 0)) return true;
-      if (stop) return false;
+      let dist; let a2; let b2; let c2; let e2 = 0;
+      if (kind === 1) {
+        a2 = T.flip[a * 18 + m]; b2 = T.twist[b * 18 + m];
+        c2 = (T.FRtoBR[c * 24 * 18 + m] / 24) | 0;
+        // Ordering key: sliceTwist alone (one pruning lookup). It is an
+        // admissible lower bound on the phase-1 distance, so using it for
+        // the skip check stays correct; the child's full dist1 check prunes
+        // anything it lets through that the full bound would have caught.
+        dist = T.sliceTwist[495 * b2 + c2];
+      } else {
+        a2 = T.URtoDF[a * 18 + m]; b2 = T.URFtoDLF[b * 18 + m]; c2 = T.FRtoBR[c * 18 + m]; e2 = PARITY_MOVE[d][m];
+        dist = T.sliceURtoDFParity[(24 * a2 + c2) * 2 + e2];
+      }
+      if (dist > togo - 1) continue;
+      SM[base + n] = m; SD[base + n] = dist; SA[base + n] = a2; SB[base + n] = b2; SC[base + n] = c2; SE[base + n] = e2; n++;
+    }
+    return n;
+  }
+
+  function phase2(depth, togo, urtodf, urftodlf, frtobr, parity, last) {
+    if (++spent > nodeBudget) { stop = true; return false; }
+    const cur = dist2(urtodf, urftodlf, frtobr, parity);
+    if (togo === 0) return cur === 0;
+    if (cur > togo) return false;
+    const next = next2[last];
+    const n = orderMoves(next, depth, 2, urtodf, urftodlf, frtobr, parity, togo);
+    const base = depth * 18;
+    for (let pass = 0; pass < 3; pass++) {
+      for (let k = 0; k < n; k++) {
+        const d = SD[base + k];
+        if (pass === 0 && d >= cur) continue;
+        if (pass === 1 && d !== cur) continue;
+        if (pass === 2 && d <= cur) continue;
+        const m = SM[base + k];
+        path[depth] = m;
+        if (phase2(depth + 1, togo - 1, SA[base + k], SB[base + k], SC[base + k], SE[base + k], (m / 3) | 0)) return true;
+        if (stop) return false;
+      }
     }
     return false;
   }
@@ -429,17 +483,26 @@ function solve(cube, { maxLength = 22, nodes: nodeBudget = 6000000, faceOrder = 
 
   function phase1(depth, togo, flip, twist, slice, last) {
     if (++spent > nodeBudget) { stop = true; return; }
+    const cur = dist1(flip, twist, slice);
     if (togo === 0) {
-      if (dist1(flip, twist, slice) === 0 && (depth === 0 || !IN_MOVES2[path[depth - 1]])) startPhase2(depth);
+      if (cur === 0 && (depth === 0 || !IN_MOVES2[path[depth - 1]])) startPhase2(depth);
       return;
     }
-    if (dist1(flip, twist, slice) > togo) return;
+    if (cur > togo) return;
     const next = next1[last];
-    for (let k = 0; k < next.length; k++) {
-      const m = next[k];
-      path[depth] = m;
-      phase1(depth + 1, togo - 1, T.flip[flip * 18 + m], T.twist[twist * 18 + m], (T.FRtoBR[slice * 24 * 18 + m] / 24) | 0, (m / 3) | 0);
-      if (stop) return;
+    const n = orderMoves(next, depth, 1, flip, twist, slice, 0, togo);
+    const base = depth * 18;
+    for (let pass = 0; pass < 3; pass++) {
+      for (let k = 0; k < n; k++) {
+        const d = SD[base + k];
+        if (pass === 0 && d >= cur) continue;
+        if (pass === 1 && d !== cur) continue;
+        if (pass === 2 && d <= cur) continue;
+        const m = SM[base + k];
+        path[depth] = m;
+        phase1(depth + 1, togo - 1, SA[base + k], SB[base + k], SC[base + k], (m / 3) | 0);
+        if (stop) return;
+      }
     }
   }
 
@@ -484,7 +547,8 @@ const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 // Node budgets are the only cut-offs: the run is deterministic.
 const BUDGET_MAIN = 5000000;
 const BUDGET_EXTRA = 5000000;
-const NODE_CAP = 170000000;
+const NODE_CAP = 200000000;
+const BUDGET_DEEP = 20000000;
 const ORDER_A = [0, 1, 2, 3, 4, 5];
 const ORDER_B = [2, 0, 1, 5, 3, 4];
 const ORDER_C = [1, 5, 0, 4, 2, 3];
@@ -517,10 +581,10 @@ for (const id of ids) {
 // only waste nodes, never a solution.
 const order = ids.map((_, i) => i).sort((a, b) => bests[b].length - bests[a].length);
 const invOf = (perm) => { const inv = [0, 0, 0, 0, 0, 0]; for (let f = 0; f < 6; f++) inv[perm[f]] = f; return inv; };
-const solveAxis = (cube, perm, faceOrder) => {
+const solveAxis = (cube, perm, faceOrder, budget = BUDGET_EXTRA) => {
   const inv = invOf(perm);
   const rcube = cubeFromFacelets(rotateFacelets(cubeToFacelets(cube), perm));
-  const s = solve(rcube, { maxLength: 22, nodes: BUDGET_EXTRA, faceOrder });
+  const s = solve(rcube, { maxLength: 22, nodes: budget, faceOrder });
   spentTotal += s.nodes;
   return s.moves === null ? null : s.moves.map((m) => inv[(m / 3) | 0] * 3 + (m % 3));
 };
@@ -534,14 +598,43 @@ const solvePlain = (cube, faceOrder) => {
   spentTotal += s.nodes;
   return s.moves;
 };
+
+const solveAxisInverse = (cube, perm, faceOrder) => {
+  const inv = invOf(perm);
+  const rcube = cubeFromFacelets(rotateFacelets(cubeToFacelets(cube), perm));
+  const s = solve(inverseCube(rcube), { maxLength: 22, nodes: BUDGET_EXTRA, faceOrder });
+  spentTotal += s.nodes;
+  return s.moves === null ? null : s.moves.reverse().map(invertMove).map((m) => inv[(m / 3) | 0] * 3 + (m % 3));
+};
 const roundFns = [
+  (cube) => solveAxis(cube, AXIS_PERMS[1], ORDER_A),
   (cube) => solveInverse(cube, ORDER_A),
   (cube) => solveAxis(cube, AXIS_PERMS[0], ORDER_A),
-  (cube) => solveInverse(cube, ORDER_B),
-  (cube) => solveAxis(cube, AXIS_PERMS[1], ORDER_A),
+  (cube) => solveAxisInverse(cube, AXIS_PERMS[1], ORDER_A),
+  (cube) => solveAxisInverse(cube, AXIS_PERMS[0], ORDER_A),
   (cube) => solvePlain(cube, ORDER_B),
   (cube) => solvePlain(cube, ORDER_C),
 ];
+// Deep orientation search, first: the worst cubes (20+ moves after round A)
+ // often hide a much shorter solution in another axis frame, but only a
+ // deep search finds it (a 5M round is too shallow there). Give the two
+ // worst cubes a 20M axis1 search before the regular 5M rounds run.
+{
+  const deepOrder = ids.map((_, i) => i).sort((a, b) => bests[b].length - bests[a].length);
+  let deepDone = 0;
+  for (const idx of deepOrder) {
+    if (deepDone >= 2) break;
+    if (bests[idx].length < 20) break;
+    if (spentTotal + BUDGET_DEEP > NODE_CAP) break;
+    const alt = solveAxis(cubes[idx], AXIS_PERMS[1], ORDER_A, BUDGET_DEEP);
+    deepDone++;
+    if (alt !== null && alt.length < bests[idx].length) {
+      const short = shorten(cubes[idx], alt);
+      const verify = (ms) => { const c = cloneCube(cubes[idx]); applyMoves(c, ms); return isSolved(c); };
+      if (verify(short)) bests[idx] = short;
+    }
+  }
+}
 for (const run of roundFns) {
   let capped = false;
   for (const idx of order) {

@@ -32,22 +32,27 @@ metric), creating the output directories itself. The grader runs it as
   **node budget** (never the wall clock, so two runs give byte-identical
   outputs), then tries independent searches for the cubes that are still
   long: the inverse cube, the other two axis orientations (a different U/D
-  axis changes the two-phase subgroup), and permuted move orders. Every
-  candidate is verified by applying it to the cube before it is kept, and a
-  shortening pass deletes any window of moves that still solves the cube.
+  axis changes the two-phase subgroup), and permuted move orders. At every
+  search node the candidate moves are tried in buckets by their resulting
+  pruning distance (lowering first), which finds short solutions with far
+  fewer nodes than a fixed move order. The two worst cubes first get a
+  deep 20M-node search in the alternate axis, where a short solution often
+  hides. Every candidate is verified by applying it to the cube before it
+  is kept, and a shortening pass deletes any window of moves that still
+  solves the cube.
 
 ## Practice result (kit practice set, scored with the kit's own checker)
 
-- **Score 685,593** (mean 685.6 points per cube). House baseline is
-  ~564,967, so this beats it by ~21%.
-- Lengths: i001 16, i002 18, i003 18, i004 20, i005 19, i006 20, i007 20,
-  i008 19, i009 20, i010 20 (average 19.0; par values 14–16).
-- Wall time ~13 s on the development machine for the whole set (limit 60 s).
+- **Score 752,167** (mean 752.2 points per cube). House baseline is
+  ~564,967, so this beats it by ~33%.
+- Lengths: i001 16, i002 18, i003 16, i004 15, i005 17, i006 19, i007 20,
+  i008 19, i009 20, i010 19 (average 17.9; par values 14–16).
+- Wall time ~34 s on the development machine for the whole set (limit 60 s).
 - Two runs produce byte-identical outputs.
 
 ## Files
 
-- `main.ts` — the whole solver (26,409 bytes).
+- `main.ts` — the whole solver (30,199 bytes).
 - `LICENSE` — MIT, copied byte-for-byte from the kit's starter (counts 0
   bytes toward the 1 MiB entry limit, as a starter file does).
 - `README.md`, `BUILD_NOTES.md` — this file and the build notes.
